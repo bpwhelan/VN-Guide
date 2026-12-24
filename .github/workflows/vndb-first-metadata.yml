@@ -24,6 +24,7 @@ jobs:
           bun - <<'JS'
           import { readdir, readFile, writeFile } from "node:fs/promises";
           import { join } from "node:path";
+          import { bestReleaseCover, coverUpdateDecision, vndbCoverProvenance } from "./tools/cover-selection.mjs";
           const legacy = JSON.parse(await readFile("games.json", "utf8"));
           const changed = new Map();
           const original = new Map([["games.json", JSON.stringify(legacy)]]);
@@ -75,23 +76,6 @@ jobs:
             const matches = releases.filter(r => valid(r) && key && r.extlinks?.some(l => urlKey(l.url) === key));
             return matches.length === 1 ? matches[0] : null;
           }
-          function coverFor(release, id) {
-            const images = (release?.images || []).filter(i =>
-              isVndbImage(i.url) && (!i.vn || i.vn === id) && (!i.languages || i.languages.includes("ja")));
-            const isPortrait = i => Array.isArray(i.dims) && i.dims.length === 2 &&
-              i.dims[0] > 0 && i.dims[1] / i.dims[0] >= 1.25;
-            // Prefer a uniquely identifiable portrait within the exact release,
-            // then fall back to its original non-portrait package/digital art.
-            for (const onlyPortrait of [true, false]) {
-              for (const type of ["pkgfront", "dig"]) {
-                const candidates = images.filter(i => i.type === type && (!onlyPortrait || isPortrait(i)));
-                const urls = [...new Set(candidates.map(i => i.url))];
-                if (urls.length === 1) return { url: urls[0], portrait: isPortrait(candidates[0]) };
-                if (urls.length > 1) return null; // Ambiguous exact-release art; no guessing.
-              }
-            }
-            return null;
-          }
           function findCharacter(route, chars) {
             const name = String(route.title || "").replace(/(?:ルート|編|エンド|END)$/iu, "");
             const key = norm(name);
@@ -129,17 +113,22 @@ jobs:
                   console.log(slug + ": " + link);
                 }
               }
-              const cover = coverFor(release, id);
-              if (meta && cover && meta.cover_url !== cover.url) {
-                // An explicitly verified publisher portrait beats an exact-release
-                // VNDB square until a VNDB portrait for that release is available.
-                const keepPortrait = meta.cover_selection?.aspect === "portrait" && !cover.portrait;
-                if (keepPortrait) {
-                  console.log(slug + ": kept verified portrait; VNDB art is not portrait");
-                } else {
+              const cover = bestReleaseCover(release, id);
+              if (meta && cover) {
+                const decision = coverUpdateDecision(meta, cover, release, id);
+                if (decision.update) {
                   meta.cover_url = cover.url;
-                  delete meta.cover_selection; // Curated fallback is no longer needed.
-                  console.log(slug + ": release cover " + cover.url);
+                  meta.cover_selection = vndbCoverProvenance(cover, release);
+                  console.log(slug + ": " + cover.aspect + " exact-release cover " + cover.url);
+                } else if (decision.reason === "already-selected") {
+                  // Backfill geometry so a later refresh cannot silently downgrade it.
+                  meta.cover_selection = {
+                    ...(meta.cover_selection || {}),
+                    aspect: cover.aspect,
+                    dimensions: cover.dimensions,
+                  };
+                } else {
+                  unresolved.push(slug + " cover kept (" + decision.reason + "): " + meta.cover_url);
                 }
               }
             } else if (target?.url && !/^https:\/\/(?:www\.)?vndb\.org\/r\d+/i.test(target.url)) {
